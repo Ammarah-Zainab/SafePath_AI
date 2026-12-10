@@ -36,11 +36,20 @@ def calculate_path_cost(graph: nx.Graph, path: list[str]) -> float:
     return total_cost
 
 
+def _is_node_unsafe(node_data: dict[str, Any]) -> bool:
+    """Return True when a node is blocked, fire-hazardous, or smoke-affected."""
+    return bool(
+        node_data.get("blocked", False)
+        or node_data.get("hazardous", False)
+        or node_data.get("smoke", False)
+    )
+
+
 def _is_traversable(graph: nx.Graph, source: str, neighbor: str) -> bool:
     """Check whether ``neighbor`` and the connecting edge are safe to traverse."""
     node_data = graph.nodes[neighbor]
     edge_data = graph.get_edge_data(source, neighbor, default={})
-    if node_data.get("blocked", False) or node_data.get("hazardous", False):
+    if _is_node_unsafe(node_data):
         return False
     if edge_data.get("blocked", False):
         return False
@@ -69,7 +78,7 @@ def bfs_search(
         }
 
     start_data = graph.nodes[start_node]
-    if start_data.get("blocked", False) or start_data.get("hazardous", False):
+    if _is_node_unsafe(start_data):
         return {
             "found": False,
             "path": [],
@@ -149,7 +158,7 @@ def dfs_search(
         }
 
     start_data = graph.nodes[start_node]
-    if start_data.get("blocked", False) or start_data.get("hazardous", False):
+    if _is_node_unsafe(start_data):
         return {
             "found": False,
             "path": [],
@@ -231,7 +240,7 @@ def ucs_search(
         }
 
     start_data = graph.nodes[start_node]
-    if start_data.get("blocked", False) or start_data.get("hazardous", False):
+    if _is_node_unsafe(start_data):
         return {
             "found": False,
             "path": [],
@@ -387,7 +396,7 @@ def astar_search(
         }
 
     start_data = graph.nodes[start_node]
-    if start_data.get("blocked", False) or start_data.get("hazardous", False):
+    if _is_node_unsafe(start_data):
         return {
             "found": False,
             "path": [],

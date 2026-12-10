@@ -6,6 +6,12 @@ import wave
 import streamlit as st
 
 from safepath.algorithms import astar_search, bfs_search, dfs_search, ucs_search
+from safepath.emergency import (
+    create_active_evacuation_graph,
+    get_available_safe_exits,
+    get_emergency_status,
+    get_smoke_spread_nodes,
+)
 from safepath.graph import create_building_graph, get_emergency_exits
 from safepath.visualization import plot_building_graph
 
@@ -47,7 +53,10 @@ st.session_state.setdefault("sound_enabled", True)
 st.session_state.setdefault("trigger_alert_sound", False)
 st.session_state.setdefault("fire_incident_active", False)
 st.session_state.setdefault("fire_alarm_played", False)
+st.session_state.setdefault("incident_counter", 0)
+st.session_state.setdefault("active_incident_id", None)
 st.session_state.setdefault("open_emergency_dialog", False)
+st.session_state.setdefault("brigade_dispatch_pending", False)
 st.session_state.setdefault("brigade_notified", False)
 st.session_state.setdefault("brigade_call_status", "Standby (Not Dialed)")
 
@@ -87,35 +96,18 @@ def generate_emergency_alert_wav() -> bytes:
     return buffer.getvalue()
 
 
-def build_active_graph():
-    """Return the building graph with active hazards/blocked edges and available exits."""
-    graph = create_building_graph()
+def build_active_graph(chosen_start: str | None = None):
+    """Return active evacuation graph (fire, smoke, blocked edges applied) and safe exits."""
     hazards = st.session_state["applied_hazardous_nodes"]
     blocked_edges = st.session_state["applied_blocked_edges"]
-
-    for node_id in hazards:
-        if node_id in graph:
-            graph.nodes[node_id]["hazardous"] = True
-
-    for u, v in blocked_edges:
-        if graph.has_edge(u, v):
-            graph[u][v]["blocked"] = True
-
-    exits = get_emergency_exits(graph, blocked_nodes=hazards)
-    return graph, exits
-
-
-def get_smoke_spread_nodes(hazards: list[str]) -> list[str]:
-    """Identify 1-hop neighbors of hazardous nodes for visual smoke-spread warning."""
-    hazard_set = set(hazards)
-    spread = {
-        neighbor
-        for node_id in hazards
-        if node_id in base_graph
-        for neighbor in base_graph.neighbors(node_id)
-        if neighbor not in hazard_set
-    }
-    return sorted(spread)
+    active_graph, _ = create_active_evacuation_graph(
+        fire_nodes=hazards,
+        blocked_edges=blocked_edges,
+        base_graph=base_graph,
+    )
+    start_loc = chosen_start or st.session_state.get("start_node", "Main_Entrance")
+    safe_exits = get_available_safe_exits(active_graph, start_loc)
+    return active_graph, safe_exits
 
 
 def clear_search_result() -> None:
@@ -131,8 +123,8 @@ def clear_search_result() -> None:
 
 def run_selected_algorithm(algorithm_name: str) -> None:
     """Execute the selected search algorithm on the active graph and save results."""
-    active_graph, active_exits = build_active_graph()
     chosen_start = st.session_state.get("start_node", "Main_Entrance")
+    active_graph, active_exits = build_active_graph(chosen_start)
     search_fn = ALGORITHMS[algorithm_name]
     result = search_fn(active_graph, chosen_start, active_exits)
 
@@ -153,8 +145,10 @@ def _reset_fire_incident_state() -> None:
     """Reset active fire incident, alarm, popup, and simulated call flags."""
     st.session_state["fire_incident_active"] = False
     st.session_state["fire_alarm_played"] = False
+    st.session_state["active_incident_id"] = None
     st.session_state["trigger_alert_sound"] = False
     st.session_state["open_emergency_dialog"] = False
+    st.session_state["brigade_dispatch_pending"] = False
     st.session_state["brigade_notified"] = False
     st.session_state["brigade_call_status"] = "Standby (Not Dialed)"
 
@@ -165,6 +159,7 @@ def apply_hazards() -> None:
     blocked_edges = [
         tuple(edge) for edge in st.session_state.get("blocked_edges_select", [])
     ]
+    prev_hazards = list(st.session_state.get("applied_hazardous_nodes", []))
     was_fire_active = st.session_state.get("fire_incident_active", False)
 
     st.session_state["applied_hazardous_nodes"] = hazards
@@ -181,27 +176,36 @@ def apply_hazards() -> None:
     if hazards:
         st.session_state["fire_incident_active"] = True
         if not was_fire_active:
-            # First detection of a new fire incident: open popup and play alarm once
+            # First detection of a new fire incident: assign ID, open popup, dispatch & beep once
+            st.session_state["incident_counter"] += 1
+            st.session_state["active_incident_id"] = (
+                f"INC-{st.session_state['incident_counter']:03d}"
+            )
             st.session_state["open_emergency_dialog"] = True
             st.session_state["trigger_alert_sound"] = True
             st.session_state["fire_alarm_played"] = True
+            st.session_state["brigade_dispatch_pending"] = True
             st.session_state["brigade_notified"] = False
-            st.session_state["brigade_call_status"] = "Standby (Not Dialed)"
+            st.session_state["brigade_call_status"] = "Dispatching (Simulation)..."
             st.toast(
-                f"FIRE EMERGENCY DETECTED at {len(hazards)} location(s)!",
+                f"FIRE EMERGENCY DETECTED ({st.session_state['active_incident_id']}) — "
+                "Simulating Fire Brigade dispatch.",
                 icon="🔥",
             )
         else:
-            # Additional fire locations during same incident: do not duplicate popup or alarm
+            # Additional fire added during active incident: update popup if fire list changed, no new alarm
+            if set(hazards) != set(prev_hazards):
+                st.session_state["open_emergency_dialog"] = True
             st.toast(
-                f"Fire incident updated: {len(hazards)} location(s) affected.",
+                f"Fire incident {st.session_state.get('active_incident_id', '')} updated: "
+                f"{len(hazards)} location(s) affected.",
                 icon="🔥",
             )
     else:
         # Clearing all fire hazards (even if blocked corridors remain) resets fire incident
         _reset_fire_incident_state()
         if blocked_edges:
-            st.toast("Blocked corridor(s) updated on building map.", icon="⛔")
+            st.toast("ROUTE OBSTRUCTIONS DETECTED: Blocked corridor(s) updated.", icon="⛔")
 
 
 def clear_hazards() -> None:
@@ -269,8 +273,8 @@ def reset_agent() -> None:
 
 def compare_all_algorithms() -> None:
     """Run all four search algorithms under identical conditions and record metrics."""
-    active_graph, active_exits = build_active_graph()
     chosen_start = st.session_state.get("start_node", "Main_Entrance")
+    active_graph, active_exits = build_active_graph(chosen_start)
     rows = []
 
     for algo_name, search_fn in ALGORITHMS.items():
@@ -294,97 +298,108 @@ def compare_all_algorithms() -> None:
     st.session_state["comparison_start_node"] = chosen_start
 
 
-@st.dialog("🚨 FIRE EMERGENCY DETECTED")
+@st.dialog("🚨 FIRE EMERGENCY – DISPATCH INITIATED")
 def show_emergency_dialog(
+    incident_id: str,
     severity_label: str,
     summary_text: str,
     start_label: str,
     fire_count: int,
     hazards_text: str,
-    exits_text: str,
-    open_exits_count: int,
-    total_exits: int,
+    smoke_text: str,
+    safe_exits: list[str],
+    all_exits: list[str],
     corridors_text: str,
 ) -> None:
-    """Display centered fire emergency popup and manual simulated Fire Brigade dispatch."""
-    st.error("## 🔥 FIRE EMERGENCY DETECTED")
+    """Display centered dispatch popup with per-exit status and simulated Fire Brigade call."""
+    st.error("## 🔥 FIRE EMERGENCY – DISPATCH INITIATED")
     st.info(
-        "**SIMULATION MODE:** Simulated emergency response interface for the SafePath AI "
-        "project. No real telephone call or emergency dispatch is made."
+        "**UNIVERSITY PROJECT SIMULATION:** No actual telephone call is placed and "
+        "no real emergency service is contacted."
     )
-    st.warning(f"**Status ({severity_label}):** {summary_text}")
+    if len(safe_exits) == 0:
+        st.error(f"**NO SAFE EVACUATION EXIT AVAILABLE** — {summary_text}")
+    else:
+        st.warning(f"**{severity_label}:** {summary_text}")
 
+    st.subheader("📋 Incident Details")
     st.markdown(
-        f"- **Affected Fire Locations ({fire_count}):** {hazards_text}\n"
-        f"- **Evacuee Current / Start Location:** {start_label}\n"
-        f"- **Available Emergency Exits ({open_exits_count} of {total_exits}):** {exits_text}\n"
-        f"- **Blocked Corridors:** {corridors_text}"
+        f"- **Incident Reference:** `{incident_id}`\n"
+        f"- **Active Fire Location(s) ({fire_count}):** {hazards_text}\n"
+        f"- **Smoke-Affected Areas:** {smoke_text}\n"
+        f"- **Starting Location:** {start_label}\n"
+        f"- **Active Blocked Corridors:** {corridors_text}"
     )
+
+    st.subheader(f"🚪 Emergency Exit Status ({len(safe_exits)} of {len(all_exits)} Available)")
+    exit_lines = []
+    for exit_id in all_exits:
+        exit_name = base_graph.nodes[exit_id]["name"]
+        status_badge = "Available" if exit_id in safe_exits else "Unavailable"
+        exit_lines.append(f"- **{exit_name}** – {status_badge}")
+    st.markdown("\n".join(exit_lines))
 
     st.divider()
-    st.subheader("🚒 Fire Brigade Dispatch (Simulation)")
-    st.caption(f"Call Status: **{st.session_state['brigade_call_status']}**")
+    st.subheader("🚒 Fire Brigade Dispatch Panel (Simulation)")
 
-    already_notified = st.session_state.get("brigade_notified", False)
-    if already_notified:
-        st.success("Fire Brigade Successfully Notified (Simulation)")
-        st.markdown(
-            "**Details Communicated in Simulated Call:**\n"
-            f"- **Fire Location(s) ({fire_count}):** {hazards_text}\n"
-            f"- **Evacuee Location:** {start_label}\n"
-            f"- **Available Exits:** {exits_text}\n"
-            f"- **Blocked Corridors:** {corridors_text}"
-        )
-
-    if st.button(
-        "🚒 Call Fire Brigade",
-        key="btn_call_brigade",
-        type="primary",
-        width="stretch",
-        disabled=already_notified,
-    ):
-        dial_progress = st.progress(0, text="Dialing Fire Brigade (Simulation)...")
+    dispatch_pending = st.session_state.pop("brigade_dispatch_pending", False)
+    if dispatch_pending and not st.session_state.get("brigade_notified", False):
+        dial_progress = st.progress(0, text="Incident registered (Simulation)...")
         for pct, msg in [
-            (35, "Dialing simulated emergency line..."),
-            (70, "Ringing simulated Fire Brigade dispatch..."),
-            (100, "Connected (Simulation) — Communicating incident details..."),
+            (35, f"Incident {incident_id} registered — initiating simulated dispatch..."),
+            (70, "Dispatch initiated — transmitting hazard and exit status (Simulation)..."),
+            (100, "FIRE BRIGADE DISPATCH COMPLETED – SIMULATION."),
         ]:
             time.sleep(0.35)
             dial_progress.progress(pct, text=msg)
         st.session_state["brigade_notified"] = True
         st.session_state["brigade_call_status"] = (
-            "Fire Brigade Successfully Notified (Simulation)"
+            "FIRE BRIGADE DISPATCH COMPLETED – SIMULATION"
         )
-        st.success("Fire Brigade Successfully Notified (Simulation)")
+
+    st.markdown(
+        "- Incident registered.\n"
+        "- Dispatch initiated.\n"
+        "- Dispatch process completed."
+        if st.session_state.get("brigade_notified", False)
+        else f"- Status: {st.session_state['brigade_call_status']}"
+    )
+
+    if st.session_state.get("brigade_notified", False):
+        available_names = (
+            ", ".join(f"{base_graph.nodes[e]['name']} ({e})" for e in safe_exits)
+            if safe_exits
+            else "None (NO SAFE EVACUATION EXIT AVAILABLE)"
+        )
+        st.success(f"**{st.session_state['brigade_call_status']}**")
         st.markdown(
-            "**Details Communicated in Simulated Call:**\n"
-            f"- **Fire Location(s) ({fire_count}):** {hazards_text}\n"
-            f"- **Evacuee Location:** {start_label}\n"
-            f"- **Available Exits:** {exits_text}\n"
+            f"**Simulated Dispatch Report (`{incident_id}`):**\n"
+            f"- **Fire Location(s):** {hazards_text}\n"
+            f"- **Smoke-Affected Areas:** {smoke_text}\n"
+            f"- **Starting Location:** {start_label}\n"
+            f"- **Available Safe Exits ({len(safe_exits)} of {len(all_exits)}):** {available_names}\n"
             f"- **Blocked Corridors:** {corridors_text}"
         )
 
 
-building_graph, available_exits = build_active_graph()
-applied_hazards = st.session_state["applied_hazardous_nodes"]
-applied_blocked_edges = st.session_state["applied_blocked_edges"]
-smoke_spread_nodes = get_smoke_spread_nodes(applied_hazards)
-total_exits = len(get_emergency_exits(base_graph))
-open_exits_count = len(available_exits)
-has_active_hazards = bool(applied_hazards or applied_blocked_edges)
-
-# Header
-st.title("🚨 SafePath AI")
-st.caption(
-    "An Intelligent Emergency Evacuation Agent Using State-Space Graph Search Algorithms"
-)
-
-# Current start node & route context
+# Current start node & active safety calculations
 start_node = st.session_state.get("start_node", "Main_Entrance")
 if start_node not in base_graph:
     start_node = "Main_Entrance"
 start_name = base_graph.nodes[start_node]["name"]
-start_is_hazardous = start_node in applied_hazards
+
+building_graph, available_exits = build_active_graph(start_node)
+applied_hazards = st.session_state["applied_hazardous_nodes"]
+applied_blocked_edges = st.session_state["applied_blocked_edges"]
+smoke_spread_nodes = get_smoke_spread_nodes(base_graph, applied_hazards)
+all_building_exits = get_emergency_exits(base_graph)
+total_exits = len(all_building_exits)
+open_exits_count = len(available_exits)
+has_fire_or_smoke = bool(applied_hazards or smoke_spread_nodes)
+has_blocked_corridors = bool(applied_blocked_edges)
+has_active_hazards = has_fire_or_smoke or has_blocked_corridors
+start_is_fire = start_node in applied_hazards
+start_is_smoke = start_node in smoke_spread_nodes
 
 current_context = (
     start_node,
@@ -397,22 +412,23 @@ is_search_current = (
 )
 current_result = st.session_state["search_result"] if is_search_current else None
 
-if current_result is not None:
-    route_available = current_result["found"]
-else:
-    route_available = bfs_search(building_graph, start_node, available_exits)["found"]
-
-is_critical_emergency = start_is_hazardous or open_exits_count == 0 or not route_available
-system_status_label = (
-    "CRITICAL"
-    if is_critical_emergency
-    else ("ACTIVE EMERGENCY" if has_active_hazards else "STANDBY (SAFE)")
+system_status_label, is_critical_emergency = get_emergency_status(
+    applied_hazards,
+    smoke_spread_nodes,
+    applied_blocked_edges,
+    available_exits,
 )
+route_available = not is_critical_emergency
+
+if is_critical_emergency:
+    kpi_status_display = f"{system_status_label} • NO SAFE EXIT"
+else:
+    kpi_status_display = system_status_label
 
 # Top KPI summary bar
 kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 with kpi1:
-    st.metric("System Status", system_status_label)
+    st.metric("System Status", kpi_status_display)
 with kpi2:
     st.metric("Starting Location", start_name)
 with kpi3:
@@ -420,7 +436,7 @@ with kpi3:
 with kpi4:
     st.metric(
         "Active Hazards",
-        f"{len(applied_hazards)} Nodes • {len(applied_blocked_edges)} Edges",
+        f"{len(applied_hazards)} Fire • {len(smoke_spread_nodes)} Smoke • {len(applied_blocked_edges)} Blocked",
     )
 
 st.divider()
@@ -432,7 +448,7 @@ with st.container(border=True):
     top_ctrl1, top_ctrl2 = st.columns([2, 3], vertical_alignment="bottom")
     with top_ctrl1:
         start_node = st.selectbox(
-            "Starting location",
+            "Starting Location",
             options=node_options,
             index=default_start_index,
             format_func=lambda node_id: f"{base_graph.nodes[node_id]['name']} ({node_id})",
@@ -614,7 +630,7 @@ with st.container(border=True):
             active_agent_node = None
 
         building_fig = plot_building_graph(
-            building_graph,
+            base_graph,
             start_node=start_node,
             current_node=current_anim_node,
             explored_nodes=explored_so_far,
@@ -692,8 +708,11 @@ with st.container(border=True):
                 display_agent_step / denom if path_length > 1 else 1.0,
                 text=(
                     f"Evacuation Agent: Node {display_agent_step + 1} of {path_length} "
-                    f"| Location: {agent_loc_name} ({active_agent_node}) | {agent_status}"
+                    f"| Current Agent Position: {agent_loc_name} ({active_agent_node}) | {agent_status}"
                 ),
+            )
+            st.caption(
+                f"Current Agent Position: **{agent_loc_name} ({active_agent_node})** — {agent_status}"
             )
 
     render_exploration_map()
@@ -878,6 +897,11 @@ with st.container(border=True):
         if applied_hazards
         else "None"
     )
+    smoke_spread_text = (
+        ", ".join(f"{base_graph.nodes[n]['name']} ({n})" for n in smoke_spread_nodes)
+        if smoke_spread_nodes
+        else "None"
+    )
     affected_corridors_text = (
         ", ".join(
             f"{base_graph.nodes[u]['name']} ↔ {base_graph.nodes[v]['name']}"
@@ -886,104 +910,142 @@ with st.container(border=True):
         if applied_blocked_edges
         else "None"
     )
-
-    if is_critical_emergency:
-        critical_reasons = []
-        if start_is_hazardous:
-            critical_reasons.append(
-                f"The selected starting location **{start_name} (`{start_node}`)** is hazardous."
-            )
-        if open_exits_count == 0:
-            critical_reasons.append(
-                f"All emergency exits are hazardous or unavailable (0 of {total_exits} remaining)."
-            )
-        elif not start_is_hazardous:
-            critical_reasons.append(
-                f"No valid evacuation route is available from **{start_name} (`{start_node}`)** "
-                "in the mapped building network due to active hazards or blocked corridors."
-            )
-
-        summary_msg = " ".join(critical_reasons)
-        severity_title = "CRITICAL EMERGENCY — No Safe Evacuation Route Available"
-        st.error(
-            f"**{severity_title}**\n\n"
-            + summary_msg
-            + f"\n\n- **Hazardous locations:** {len(applied_hazards)} ({affected_hazards_text})"
-            + f"\n- **Blocked corridors:** {len(applied_blocked_edges)} ({affected_corridors_text})"
-            + f"\n- **Available emergency exits:** {open_exits_count} of {total_exits}"
-        )
-    elif has_active_hazards:
-        severity_title = "ACTIVE EMERGENCY — Hazards Detected"
-        summary_msg = (
-            f"{len(applied_hazards)} hazardous location(s) and "
-            f"{len(applied_blocked_edges)} blocked corridor(s) active; "
-            f"{open_exits_count} of {total_exits} emergency exits remain available."
-        )
-        st.warning(
-            f"**{severity_title}**\n\n"
-            f"- **Hazardous locations:** {len(applied_hazards)} ({affected_hazards_text})\n"
-            f"- **Blocked corridors:** {len(applied_blocked_edges)} ({affected_corridors_text})\n"
-            f"- **Available emergency exits:** {open_exits_count} of {total_exits}"
-        )
-        if current_result is not None and current_result["found"]:
-            selected_algo = st.session_state["selected_algorithm"]
-            st.info(
-                f"A valid evacuation route is available. Current **{selected_algo}** route: "
-                f"destination **{current_result['target_exit']}** "
-                f"(total path cost: **{current_result['cost']:g}**)."
-            )
-        else:
-            st.info(
-                f"A valid evacuation route is available from **{start_name} (`{start_node}`)** "
-                "in the current building network. Run BFS, DFS, UCS, or A* to view a specific route."
-            )
-    else:
-        severity_title = "Normal Standby"
-        summary_msg = f"All {total_exits} emergency exits are open."
-        st.success(
-            f"No active emergency. Simulation is ready — {open_exits_count} of {total_exits} "
-            "emergency exits are available."
-        )
-        if current_result is not None and current_result["found"]:
-            selected_algo = st.session_state["selected_algorithm"]
-            st.info(
-                f"A valid evacuation route is available. Current **{selected_algo}** route: "
-                f"destination **{current_result['target_exit']}** "
-                f"(total path cost: **{current_result['cost']:g}**)."
-            )
-        else:
-            st.info(
-                f"A valid evacuation route is available from **{start_name} (`{start_node}`)** "
-                "in the current building network."
-            )
-
     available_exits_text = (
         ", ".join(f"{base_graph.nodes[e]['name']} ({e})" for e in available_exits)
         if available_exits
         else "None"
     )
-    fire_active = bool(applied_hazards)
+    exit_status_summary = ", ".join(
+        f"{base_graph.nodes[e]['name']}: {'Available' if e in available_exits else 'Unavailable'}"
+        for e in all_building_exits
+    )
+    incident_id = st.session_state.get("active_incident_id") or "INC-000"
 
-    if fire_active:
+    if has_fire_or_smoke:
+        severity_title = "FIRE EMERGENCY DETECTED"
+        if is_critical_emergency:
+            critical_reasons = []
+            if start_is_fire:
+                critical_reasons.append(
+                    f"Starting Location **{start_name} (`{start_node}`)** is on fire."
+                )
+            elif start_is_smoke:
+                critical_reasons.append(
+                    f"Starting Location **{start_name} (`{start_node}`)** is smoke-affected."
+                )
+            critical_reasons.append(
+                "NO SAFE EVACUATION EXIT AVAILABLE from the selected Starting Location."
+            )
+            summary_msg = " ".join(critical_reasons)
+            st.error(
+                f"**{severity_title} — NO SAFE EVACUATION EXIT AVAILABLE**\n\n"
+                f"{summary_msg}\n\n"
+                f"- **Fire locations ({len(applied_hazards)}):** {affected_hazards_text}\n"
+                f"- **Smoke-affected areas ({len(smoke_spread_nodes)}):** {smoke_spread_text}\n"
+                f"- **Blocked corridors ({len(applied_blocked_edges)}):** {affected_corridors_text}\n"
+                f"- **Available emergency exits:** {open_exits_count} of {total_exits} ({exit_status_summary})"
+            )
+        else:
+            summary_msg = (
+                f"{len(applied_hazards)} fire location(s), {len(smoke_spread_nodes)} smoke-affected "
+                f"area(s), and {len(applied_blocked_edges)} blocked corridor(s); "
+                f"{open_exits_count} of {total_exits} safe exit(s) reachable."
+            )
+            st.error(
+                f"**{severity_title}**\n\n"
+                f"- **Fire locations ({len(applied_hazards)}):** {affected_hazards_text}\n"
+                f"- **Smoke-affected areas ({len(smoke_spread_nodes)}):** {smoke_spread_text}\n"
+                f"- **Blocked corridors ({len(applied_blocked_edges)}):** {affected_corridors_text}\n"
+                f"- **Available emergency exits ({open_exits_count} of {total_exits}):** {available_exits_text}"
+            )
+            if current_result is not None and current_result["found"]:
+                selected_algo = st.session_state["selected_algorithm"]
+                st.info(
+                    f"A safe evacuation route is available. Current **{selected_algo}** route: "
+                    f"destination **{current_result['target_exit']}** "
+                    f"(total path cost: **{current_result['cost']:g}**)."
+                )
+            else:
+                st.info(
+                    f"Safe exit(s) reachable from **{start_name} (`{start_node}`)**: "
+                    f"{available_exits_text}. Run BFS, DFS, UCS, or A* to view a specific route."
+                )
+    elif has_blocked_corridors:
+        severity_title = "ROUTE OBSTRUCTIONS DETECTED"
+        if is_critical_emergency:
+            summary_msg = (
+                f"NO SAFE EVACUATION EXIT AVAILABLE from {start_name} ({start_node}) "
+                "due to blocked corridors."
+            )
+            st.error(
+                f"**{severity_title} — NO SAFE EVACUATION EXIT AVAILABLE**\n\n"
+                f"{summary_msg}\n\n"
+                f"- **Blocked corridors ({len(applied_blocked_edges)}):** {affected_corridors_text}\n"
+                f"- **Available emergency exits:** {open_exits_count} of {total_exits} ({exit_status_summary})"
+            )
+        else:
+            summary_msg = (
+                f"{len(applied_blocked_edges)} blocked corridor(s) active; "
+                f"{open_exits_count} of {total_exits} safe exit(s) reachable."
+            )
+            st.warning(
+                f"**{severity_title}**\n\n"
+                f"- **Blocked corridors ({len(applied_blocked_edges)}):** {affected_corridors_text}\n"
+                f"- **Available emergency exits ({open_exits_count} of {total_exits}):** {available_exits_text}"
+            )
+            if current_result is not None and current_result["found"]:
+                selected_algo = st.session_state["selected_algorithm"]
+                st.info(
+                    f"Alternative safe route available. Current **{selected_algo}** route: "
+                    f"destination **{current_result['target_exit']}** "
+                    f"(total path cost: **{current_result['cost']:g}**)."
+                )
+            else:
+                st.info(
+                    f"Reachable safe exit(s) from **{start_name} (`{start_node}`)**: "
+                    f"{available_exits_text}."
+                )
+    else:
+        severity_title = "SYSTEM STANDBY"
+        summary_msg = f"All {total_exits} emergency exits are reachable."
+        st.success(
+            f"**{severity_title}** — No active hazards or route obstructions. "
+            f"{open_exits_count} of {total_exits} emergency exits are available ({available_exits_text})."
+        )
+        if current_result is not None and current_result["found"]:
+            selected_algo = st.session_state["selected_algorithm"]
+            st.info(
+                f"Safe evacuation route ready. Current **{selected_algo}** route: "
+                f"destination **{current_result['target_exit']}** "
+                f"(total path cost: **{current_result['cost']:g}**)."
+            )
+        else:
+            st.info(
+                f"Safe evacuation routes are available from **{start_name} (`{start_node}`)** "
+                "in the building network."
+            )
+
+    if has_fire_or_smoke:
         notif_col1, notif_col2, notif_col3 = st.columns(
             [2, 1.5, 1.5], vertical_alignment="center"
         )
         with notif_col1:
             if st.button(
-                "🚒 Open Fire Emergency Popup / Call Fire Brigade",
+                "🚒 Open Fire Emergency Popup",
                 key="btn_open_dispatch",
                 type="primary",
                 width="stretch",
             ):
                 show_emergency_dialog(
+                    incident_id,
                     severity_title,
                     summary_msg,
                     f"{start_name} ({start_node})",
                     len(applied_hazards),
                     affected_hazards_text,
-                    available_exits_text,
-                    open_exits_count,
-                    total_exits,
+                    smoke_spread_text,
+                    available_exits,
+                    all_building_exits,
                     affected_corridors_text,
                 )
         with notif_col2:
@@ -1001,14 +1063,15 @@ with st.container(border=True):
 
         if st.session_state.pop("open_emergency_dialog", False):
             show_emergency_dialog(
+                incident_id,
                 severity_title,
                 summary_msg,
                 f"{start_name} ({start_node})",
                 len(applied_hazards),
                 affected_hazards_text,
-                available_exits_text,
-                open_exits_count,
-                total_exits,
+                smoke_spread_text,
+                available_exits,
+                all_building_exits,
                 affected_corridors_text,
             )
     else:

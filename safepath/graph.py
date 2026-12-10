@@ -92,12 +92,14 @@ def get_emergency_exits(
     graph: nx.Graph,
     blocked_nodes: Optional[Iterable[str]] = None,
 ) -> list[str]:
-    """Return a list of available emergency exit node IDs in the graph."""
+    """Return a list of safe, unblocked emergency exit node IDs in the graph."""
     blocked = set(blocked_nodes) if blocked_nodes is not None else set()
     return [
         node_id
         for node_id, data in graph.nodes(data=True)
         if data.get("type") == "exit"
         and not data.get("blocked", False)
+        and not data.get("hazardous", False)
+        and not data.get("smoke", False)
         and node_id not in blocked
     ]
